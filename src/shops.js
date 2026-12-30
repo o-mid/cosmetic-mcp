@@ -1,9 +1,13 @@
-const UA = "cosmetic-mcp/0.1 (+read-only product search)";
-const GAP_MS = 400;
+const UA = "cosmetic-mcp/0.2.0 (+read-only product search)";
 const CACHE_MS = 3 * 60 * 1000;
+const CACHE_MAX = 32;
+const FETCH_TIMEOUT_MS = 15000;
+const DEFAULT_GAP_MS = 400;
+const DEFAULT_MAX_RESPONSE_BYTES = 2_000_000;
 
 const cache = new Map();
 let lastCall = 0;
+let fetchImpl = globalThis.fetch.bind(globalThis);
 
 const WOO = [
   {
@@ -35,8 +39,38 @@ const KHANOUMI = {
 
 export const SHOPS = [...WOO, KHANOUMI];
 
+export const ALLOWED_HOSTS = new Set([
+  "aradokht.net",
+  "www.aradokht.net",
+  "mouliyan.com",
+  "www.mouliyan.com",
+  "nazisho.com",
+  "www.nazisho.com",
+  "khanoumi.com",
+  "www.khanoumi.com",
+]);
+
+function gapMs() {
+  const n = Number(process.env.COSMETIC_MCP_GAP_MS);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_GAP_MS;
+}
+
+function maxResponseBytes() {
+  const n = Number(process.env.COSMETIC_MCP_MAX_RESPONSE_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_RESPONSE_BYTES;
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+export function resetShopState() {
+  cache.clear();
+  lastCall = 0;
+}
+
+export function setFetchForTests(fn) {
+  fetchImpl = fn ?? globalThis.fetch.bind(globalThis);
 }
 
 function cacheGet(key) {
@@ -49,22 +83,86 @@ function cacheGet(key) {
   return hit.value;
 }
 
+function cacheSet(key, value) {
+  if (cache.size >= CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    cache.delete(oldest);
+  }
+  cache.set(key, { exp: Date.now() + CACHE_MS, value });
+}
+
+export function assertAllowedUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("Blocked URL");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Blocked URL");
+  }
+  if (!ALLOWED_HOSTS.has(parsed.hostname)) {
+    throw new Error(`Blocked host: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+async function readLimited(res, maxBytes) {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error("Shop response too large");
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error("Shop response too large");
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error("Shop response too large");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
+function shopHttpError(status) {
+  return new Error(`HTTP ${status}`);
+}
+
 async function getJson(url) {
-  const cached = cacheGet(url);
+  const parsed = assertAllowedUrl(url);
+  const cached = cacheGet(parsed.href);
   if (cached) return cached;
-  const wait = GAP_MS - (Date.now() - lastCall);
+  const wait = gapMs() - (Date.now() - lastCall);
   if (wait > 0) await sleep(wait);
   lastCall = Date.now();
-  const res = await fetch(url, {
+  const res = await fetchImpl(parsed.href, {
     headers: { accept: "application/json", "user-agent": UA },
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    redirect: "follow",
   });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`HTTP ${res.status}: ${body.slice(0, 160)}`);
+  assertAllowedUrl(res.url || parsed.href);
+  const buf = await readLimited(res, maxResponseBytes());
+  if (!res.ok) throw shopHttpError(res.status);
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().includes("json")) {
+    throw new Error("Unexpected content type from shop");
   }
-  const json = await res.json();
-  cache.set(url, { exp: Date.now() + CACHE_MS, value: json });
+  let json;
+  try {
+    json = JSON.parse(buf.toString("utf8"));
+  } catch {
+    throw new Error("Shop returned invalid JSON");
+  }
+  cacheSet(parsed.href, json);
   return json;
 }
 
