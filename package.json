@@ -6,7 +6,9 @@
   "description": "Read-only MCP for four Iranian cosmetics shops.",
   "scripts": {
     "start": "node src/index.js --http",
-    "verify": "node scripts/verify.mjs"
+    "test": "node --test test/*.test.js",
+    "verify": "node scripts/verify.mjs",
+    "record-fixtures": "node scripts/record-fixtures.mjs"
   },
   "engines": {
     "node": ">=18"
