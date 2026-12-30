@@ -98,6 +98,28 @@ test("invalid JSON returns HTTP 400", async () => {
   assert.equal(res.status, 400);
 });
 
+async function postOversized(bytes) {
+  const res = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: Buffer.alloc(bytes, 0x61),
+  });
+  const text = await res.text();
+  return { status: res.status, text, json: JSON.parse(text) };
+}
+
+test("POST /mcp with a 1.1 MB body returns HTTP 413 JSON", async () => {
+  const result = await postOversized(1_100_000);
+  assert.equal(result.status, 413);
+  assert.deepEqual(result.json, { error: "body too large" });
+});
+
+test("POST /mcp with a 2 MB body returns HTTP 413 JSON", async () => {
+  const result = await postOversized(2_000_000);
+  assert.equal(result.status, 413);
+  assert.deepEqual(result.json, { error: "body too large" });
+});
+
 test("tools/call without a name is an invalid params error", async () => {
   const msg = await handle({ jsonrpc: "2.0", id: 9, method: "tools/call", params: {} });
   assert.equal(msg.error.code, -32602);

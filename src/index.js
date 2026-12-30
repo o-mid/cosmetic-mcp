@@ -100,20 +100,42 @@ async function dispatch(body) {
   process.stdout.write(payload);
 }
 
+function bodyTooLargeError() {
+  const err = new Error("body too large");
+  err.statusCode = 413;
+  return err;
+}
+
+function drainRequest(req) {
+  if (!req.readableEnded && !req.destroyed) req.resume();
+}
+
 async function readBody(req, maxBytes) {
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw bodyTooLargeError();
+  }
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
     if (size > maxBytes) {
-      req.destroy();
-      const err = new Error("body too large");
-      err.statusCode = 413;
-      throw err;
+      req.pause();
+      throw bodyTooLargeError();
     }
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
+}
+
+function sendBodyTooLarge(req, res) {
+  drainRequest(req);
+  if (res.headersSent) return;
+  res.writeHead(413, {
+    "content-type": "application/json",
+    connection: "close",
+  });
+  res.end(JSON.stringify({ error: "body too large" }));
 }
 
 export function createHttpServer() {
@@ -143,8 +165,7 @@ export function createHttpServer() {
         raw = await readBody(req, MAX_BODY_BYTES);
       } catch (err) {
         if (err.statusCode === 413) {
-          res.writeHead(413, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "body too large" }));
+          sendBodyTooLarge(req, res);
           return;
         }
         throw err;
